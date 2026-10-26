@@ -137,6 +137,64 @@ try {
   console.warn("[warn] morgan 미설치 – 요청 로깅 미적용");
 }
 
+// ---------------------- /links: BX Link Saver (Oracle 서버의 링크 받기 앱) 프록시
+// 앱 서버는 주소가 바뀌는 임시 터널(trycloudflare)이라, 앱 서버가 2분마다 지금 주소를 /links-origin 으로 알려준다.
+// 비밀값 원문은 앱 서버 config.json 에만 있고 여기에는 해시만 둔다(공개 저장소).
+const LINKS_SECRET_SHA256 = "e1484b9c5ddb318b57cbee04a8138d563a5fb1eb4c43a59d085e363559dc2756";
+const LINKS_ORIGIN_RE = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/;
+let linksOrigin = process.env.LINKS_ORIGIN || "";
+
+app.post("/links-origin", express.json({ limit: "4kb" }), async (req, res) => {
+  const { createHash, timingSafeEqual } = await import("crypto");
+  const got = createHash("sha256").update(String(req.get("x-links-secret") || "")).digest();
+  const want = Buffer.from(LINKS_SECRET_SHA256, "hex");
+  const url = String(req.body?.url || "");
+  if (!timingSafeEqual(got, want) || !LINKS_ORIGIN_RE.test(url)) return res.status(403).json({ ok: false });
+  if (linksOrigin !== url) console.log("[links] origin", url);
+  linksOrigin = url;
+  res.json({ ok: true });
+});
+
+const LINKS_HOP = new Set(["connection", "keep-alive", "transfer-encoding", "upgrade", "te", "trailer",
+  "proxy-authorization", "proxy-authenticate", "host", "content-length", "accept-encoding"]);
+
+app.use("/links", async (req, res) => {
+  // 앱은 상대 경로로 움직이니 /links 는 반드시 /links/ 로
+  if (req.originalUrl === "/links" || req.originalUrl.startsWith("/links?")) {
+    return res.redirect(301, "/links/" + req.originalUrl.slice(6));
+  }
+  if (!linksOrigin) {
+    return res.status(503).type("text/html; charset=utf-8").send(
+      "<meta name=viewport content='width=device-width'><p style='font:16px sans-serif;padding:24px;background:#EDE5DE;color:#111'>" +
+      "BX Link Saver가 잠시 연결되지 않음. 2분쯤 뒤 다시 열어야 함.</p>");
+  }
+  const headers = {};
+  for (const [k, v] of Object.entries(req.headers)) if (!LINKS_HOP.has(k)) headers[k] = v;
+  headers["x-forwarded-prefix"] = "/links";
+  headers["accept-encoding"] = "identity";
+  try {
+    const hasBody = !["GET", "HEAD"].includes(req.method);
+    const r = await fetch(linksOrigin + req.url, {
+      method: req.method, headers, redirect: "manual",
+      body: hasBody ? req : undefined, duplex: hasBody ? "half" : undefined,
+    });
+    res.status(r.status);
+    r.headers.forEach((v, k) => {
+      // 파일 크기(content-length)는 그대로 넘겨 다운로드 진행률이 보이게
+      if ((k === "content-length" || !LINKS_HOP.has(k)) && k !== "set-cookie" && k !== "content-encoding") res.setHeader(k, v);
+    });
+    const cookies = r.headers.getSetCookie?.() || (r.headers.get("set-cookie") ? [r.headers.get("set-cookie")] : []);
+    if (cookies.length) res.setHeader("set-cookie", cookies);
+    if (!r.body || req.method === "HEAD") return res.end();
+    const { Readable } = await import("stream");
+    Readable.fromWeb(r.body).on("error", () => res.destroy()).pipe(res);
+  } catch (e) {
+    console.warn("[links]", e?.message || e);
+    if (!res.headersSent) res.status(502).type("text/plain; charset=utf-8").send("BX Link Saver에 연결하지 못함. 잠시 뒤 다시 시도해야 함.");
+    else res.destroy();
+  }
+});
+
 // 보안/로깅/압축
 app.use(helmetMw);
 app.use(compressionMw);
