@@ -137,6 +137,83 @@ try {
   console.warn("[warn] morgan 미설치 – 요청 로깅 미적용");
 }
 
+// ---------------------- 입장 비밀번호: 사이트 처음 들어올 때 한 번만 묻고, 1년짜리 쿠키로 기억
+// 공개 저장소라 비밀번호 원문은 두지 않는다. 쿠키 값 = sha256("bx-gate-v1:" + 비밀번호), 여기에는 그 값의 해시만 둔다.
+// 비밀번호를 바꾸면 GATE_TOKEN_SHA256 을 새로 계산해 넣는다(기존 쿠키는 모두 다시 묻게 됨).
+const { createHash: gateHash, timingSafeEqual: gateEq } = await import("crypto");
+const GATE_COOKIE = "bx_gate";
+const GATE_TOKEN_SHA256 = Buffer.from("725c101625c40206baa46d9bb724df635d163777e246ac1b403d74b145818bd1", "hex");
+const GATE_OPEN_PATHS = new Set(["/health", "/links-origin", "/gate"]);
+const sha256 = (s) => gateHash("sha256").update(s).digest();
+const gateTokenFor = (pw) => sha256("bx-gate-v1:" + pw).toString("hex");
+const gateOk = (tok) => /^[0-9a-f]{64}$/.test(tok || "") && gateEq(sha256(tok), GATE_TOKEN_SHA256);
+function readCookie(req, name) {
+  for (const part of String(req.headers.cookie || "").split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0 && part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return "";
+}
+const safeNext = (n) => (typeof n === "string" && n.startsWith("/") && !n.startsWith("//") && !n.startsWith("/\\") ? n : "/");
+const escAttr = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function gatePage(next, err = "") {
+  return `<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>BX_AI_Agency</title>
+<meta name="robots" content="noindex">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@300;400;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg-top:#EDE5DE;--bg-bottom:#EADCD7;--paper:#F4F1EB;--ink:#111;--ink-muted:#5C5C5C;--hairline:#1111112E;
+--font:"Noto Sans KR","Apple SD Gothic Neo","Pretendard",sans-serif;--margin:clamp(24px,4.4vw,64px)}
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100vh;background:linear-gradient(180deg,var(--bg-top),var(--bg-bottom)) fixed;color:var(--ink);
+font-family:var(--font);-webkit-font-smoothing:antialiased;word-break:keep-all}
+.triple{position:fixed;top:0;bottom:0;left:8px;width:13px;border-left:1px solid var(--ink);border-right:1px solid var(--ink);pointer-events:none}
+.triple::after{content:"";position:absolute;top:0;bottom:0;left:5px;border-left:1px solid var(--ink)}
+main{padding:var(--margin) var(--margin) var(--margin) calc(var(--margin) + 24px);max-width:980px}
+h1{font-weight:300;font-size:clamp(40px,5.75vw,111px);letter-spacing:-.03em;line-height:1}
+h1 b{display:block;font-weight:700;font-size:.56em;letter-spacing:-.005em;margin-bottom:.14em}
+p{margin-top:clamp(12px,1.4vw,24px);color:var(--ink-muted);font-size:clamp(17px,1.6vw,30px);line-height:1.4}
+form{margin-top:clamp(40px,5vw,80px);border-top:1px solid var(--ink);padding-top:20px;max-width:520px}
+label{font-size:12px;font-weight:700;letter-spacing:.1em}
+input{display:block;width:100%;margin-top:14px;border:0;border-bottom:1px solid var(--hairline);border-radius:0;background:transparent;
+color:var(--ink);font:300 clamp(20px,1.8vw,30px)/1.4 var(--font);padding:0 0 12px;outline:0}
+input:focus{border-bottom-color:var(--ink)}
+button{margin-top:24px;width:100%;border:0;border-radius:999px;min-height:52px;font:700 15px/1 var(--font);letter-spacing:.06em;
+background:var(--ink);color:var(--paper);cursor:pointer}
+.err{min-height:22px;margin-top:12px;font-size:14px}
+</style></head><body><div class="triple" aria-hidden="true"></div><main>
+<h1><b>BX_AI_AGENCY</b>Welcome.</h1>
+<p>처음 한 번만 비밀번호를 넣으면 이 브라우저에서는 다시 묻지 않음.</p>
+<form method="post" action="/gate"><input type="hidden" name="next" value="${escAttr(next)}">
+<label for="pw">PASSWORD</label>
+<input id="pw" name="password" type="password" autocomplete="current-password" required autofocus>
+<button type="submit">ENTER</button><div class="err" role="alert">${escAttr(err)}</div></form>
+</main></body></html>`;
+}
+
+app.get("/gate", (req, res) => {
+  const next = safeNext(req.query.next);
+  if (gateOk(readCookie(req, GATE_COOKIE))) return res.redirect(302, next);
+  res.set("Cache-Control", "no-store").type("html").send(gatePage(next));
+});
+app.post("/gate", express.urlencoded({ extended: false, limit: "4kb" }), async (req, res) => {
+  const next = safeNext(req.body?.next);
+  const tok = gateTokenFor(String(req.body?.password || "").trim());
+  if (gateOk(tok)) {
+    res.set("Set-Cookie", `${GATE_COOKIE}=${tok}; Max-Age=31536000; Path=/; HttpOnly; Secure; SameSite=Lax`);
+    return res.redirect(303, next);
+  }
+  await new Promise((r) => setTimeout(r, 1200)); // 마구 대입 늦추기
+  res.status(401).set("Cache-Control", "no-store").type("html").send(gatePage(next, "비밀번호가 맞지 않음. 다시 넣어야 함."));
+});
+app.use((req, res, next) => {
+  if (GATE_OPEN_PATHS.has(req.path) || gateOk(readCookie(req, GATE_COOKIE))) return next();
+  if (req.method === "GET" || req.method === "HEAD") {
+    return res.redirect(302, "/gate?next=" + encodeURIComponent(req.originalUrl));
+  }
+  res.status(401).json({ error: "gate" });
+});
+
 // ---------------------- /links: BX Link Saver (Oracle 서버의 링크 받기 앱) 프록시
 // 앱 서버는 주소가 바뀌는 임시 터널(trycloudflare)이라, 앱 서버가 2분마다 지금 주소를 /links-origin 으로 알려준다.
 // 비밀값 원문은 앱 서버 config.json 에만 있고 여기에는 해시만 둔다(공개 저장소).
